@@ -81,7 +81,11 @@ class ArView(
     private var selectedNode: Node? = null
     private val detectedPlanes = mutableSetOf<Plane>()
     private val anchorNodesMap = mutableMapOf<String, AnchorNode>()
+    private var lastFrameTime: Long = 0L
+    private val MIN_FRAME_INTERVAL = 33000L // ~30 FPS max
     private var showAnimatedGuide = true
+    private var animatedGuideStartTime: Long = 0L
+    private val ANIMATED_GUIDE_TIMEOUT = 30000L // 30 seconds timeout
     private var showFeaturePoints = false
     private val pointCloudNodes = mutableListOf<PointCloudNode>()
     private var lastPointCloudTimestamp: Long? = null
@@ -175,7 +179,7 @@ class ArView(
                     instantPlacementMode = Config.InstantPlacementMode.DISABLED
                     lightEstimationMode = Config.LightEstimationMode.ENVIRONMENTAL_HDR
                     focusMode = Config.FocusMode.AUTO
-                    planeFindingMode = Config.PlaneFindingMode.DISABLED
+                    planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
                 }
             }
         )
@@ -383,17 +387,19 @@ class ArView(
             handleRotation = call.argument<Boolean>("handleRotation") ?: false
 
             sceneView.session?.let { session ->
+                val planeMode = when (argPlaneDetectionConfig) {
+                    1 -> Config.PlaneFindingMode.HORIZONTAL
+                    2 -> Config.PlaneFindingMode.VERTICAL
+                    3 -> Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
+                    else -> Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL // Default to enabled
+                }
+                Log.d(TAG, "Configuring session with plane detection: $planeMode")
                 session.configure(session.config.apply {
                     depthMode = when (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
                         true -> Config.DepthMode.AUTOMATIC
                         else -> Config.DepthMode.DISABLED
                     }
-                    planeFindingMode = when (argPlaneDetectionConfig) {
-                        1 -> Config.PlaneFindingMode.HORIZONTAL
-                        2 -> Config.PlaneFindingMode.VERTICAL
-                        3 -> Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-                        else -> Config.PlaneFindingMode.DISABLED
-                    }
+                    planeFindingMode = planeMode
                 })
             }
 
@@ -423,23 +429,37 @@ class ArView(
 
                 onFrame = { frameTime ->
                     try {
-                        if (!isSessionPaused) {
+                        // Throttle frame processing to reduce buffer pressure
+                        if (frameTime - lastFrameTime >= MIN_FRAME_INTERVAL) {
+                            lastFrameTime = frameTime
+
+                            if (!isSessionPaused) {
                             session?.update()?.let { frame ->
+                                val currentFps = frame.fps(lastPointCloudFrame)
+                                // Throttle point cloud updates to reduce buffer pressure
+                                val shouldUpdatePointCloud = showFeaturePoints && 
+                                    (currentFps < 10 || lastPointCloudTimestamp == null || 
+                                     frameTime - (lastPointCloudTimestamp ?: 0) > 100000000) // 100ms
+
                                 if (showAnimatedGuide) {
-                                    frame.getUpdatedTrackables(Plane::class.java).forEach { plane ->
-                                        if (plane.trackingState == TrackingState.TRACKING) {
-                                            rootLayout.findViewWithTag<View>("hand_motion_layout")?.let { handMotionLayout ->
-                                                rootLayout.removeView(handMotionLayout)
-                                                showAnimatedGuide = false
-                                            }
-                                        }
+                                    val currentTime = System.currentTimeMillis()
+                                    val shouldRemoveGuide = frame.getUpdatedTrackables(Plane::class.java).any { plane ->
+                                        plane.trackingState == TrackingState.TRACKING
+                                    } || (currentTime - animatedGuideStartTime > ANIMATED_GUIDE_TIMEOUT.toLong())
+
+                                    if (shouldRemoveGuide) {
+                                        Log.d(TAG, "Removing hand animation due to plane detection or timeout")
+                                        rootLayout.findViewWithTag<View>("hand_motion_layout")?.let { handMotionLayout ->
+                                            rootLayout.removeView(handMotionLayout)
+                                            showAnimatedGuide = false
+                                            Log.d(TAG, "Hand animation removed successfully")
+                                        } ?: Log.d(TAG, "Hand motion layout not found")
                                     }
                                 }
 
-                                if (showFeaturePoints) {
-                                    val currentFps = frame.fps(lastPointCloudFrame)
-                                    if (currentFps < 10) {
-                                        frame.acquirePointCloud()?.let { pointCloud ->
+                                if (shouldUpdatePointCloud) {
+                                    frame.acquirePointCloud()?.let { pointCloud ->
+                                        try {
                                             if (pointCloud.timestamp != lastPointCloudTimestamp) {
                                                 lastPointCloudFrame = frame
                                                 lastPointCloudTimestamp = pointCloud.timestamp
@@ -462,24 +482,27 @@ class ArView(
                                                     val confidence = pointsBuffer[pointIndex + 3]
                                                     addPointCloudNode(index, position, confidence)
                                                 }
-
-                                                pointCloud.release()
                                             }
+                                        } finally {
+                                            pointCloud.release()
                                         }
                                     }
                                 }
 
                                 frame.getUpdatedTrackables(Plane::class.java).forEach { plane ->
+                                    Log.d(TAG, "Plane found: ${plane.trackingState}, type: ${plane.type}")
                                     if (plane.trackingState == TrackingState.TRACKING &&
                                         !detectedPlanes.contains(plane)
                                     ) {
                                         detectedPlanes.add(plane)
+                                        Log.d(TAG, "New tracked plane detected, total: ${detectedPlanes.size}")
                                         mainScope.launch {
                                             sessionChannel.invokeMethod("onPlaneDetected", detectedPlanes.size)
                                         }
                                     }
                                 }
                             }
+                        }
                         }
                     } catch (e: Exception) {
                         when (e) {
@@ -520,24 +543,37 @@ class ArView(
 
                                 Log.d("ArView", "Hit Results count: ${hitResults.size}")
 
-                                val planeHits =
-                                    hitResults
-                                        .filter { hit ->
-                                            val trackable = hit.trackable
-                                            trackable is Plane && trackable.trackingState == TrackingState.TRACKING
-                                        }.map { hit ->
+                                val allHits = hitResults.map { hit ->
+                                    val trackable = hit.trackable
+                                    when {
+                                        trackable is Plane && trackable.trackingState == TrackingState.TRACKING -> {
                                             mapOf(
-                                                "type" to 1,
+                                                "type" to 1, // Plane hit
                                                 "distance" to hit.distance.toDouble(),
-                                                "position" to
-                                                    mapOf(
-                                                        "x" to hit.hitPose.tx().toDouble(),
-                                                        "y" to hit.hitPose.ty().toDouble(),
-                                                        "z" to hit.hitPose.tz().toDouble(),
-                                                    ),
+                                                "position" to mapOf(
+                                                    "x" to hit.hitPose.tx().toDouble(),
+                                                    "y" to hit.hitPose.ty().toDouble(),
+                                                    "z" to hit.hitPose.tz().toDouble(),
+                                                ),
                                             )
                                         }
-                                notifyPlaneOrPointTap(planeHits)
+                                        else -> {
+                                            // Point/feature hit
+                                            mapOf(
+                                                "type" to 2, // Point hit
+                                                "distance" to hit.distance.toDouble(),
+                                                "position" to mapOf(
+                                                    "x" to hit.hitPose.tx().toDouble(),
+                                                    "y" to hit.hitPose.ty().toDouble(),
+                                                    "z" to hit.hitPose.tz().toDouble(),
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
+                                if (allHits.isNotEmpty()) {
+                                    notifyPlaneOrPointTap(allHits)
+                                }
                             }
                             true
                         }
@@ -545,6 +581,7 @@ class ArView(
                 )
 
                 if (argShowAnimatedGuide == true && showAnimatedGuide == true) {
+                    animatedGuideStartTime = System.currentTimeMillis()
                     val handMotionLayout =
                         LayoutInflater
                             .from(context)
@@ -861,6 +898,12 @@ class ArView(
 
     private fun handleSnapshot(result: MethodChannel.Result) {
         try {
+            // Check if session is paused or not ready
+            if (isSessionPaused || sceneView.session?.update() == null) {
+                result.error("SNAPSHOT_ERROR", "AR session not ready for snapshot", null)
+                return
+            }
+
             mainScope.launch {
                 val bitmap =
                     withContext(Dispatchers.Main) {
@@ -875,12 +918,19 @@ class ArView(
                             val listener =
                                 PixelCopy.OnPixelCopyFinishedListener { copyResult ->
                                     if (copyResult == PixelCopy.SUCCESS) {
-                                        val byteStream = java.io.ByteArrayOutputStream()
-                                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, byteStream)
-                                        val byteArray = byteStream.toByteArray()
-                                        result.success(byteArray)
+                                        try {
+                                            val byteStream = java.io.ByteArrayOutputStream()
+                                            bitmap.compress(Bitmap.CompressFormat.PNG, 90, byteStream) // Lower quality to reduce size
+                                            val byteArray = byteStream.toByteArray()
+                                            result.success(byteArray)
+                                        } catch (e: Exception) {
+                                            result.error("SNAPSHOT_COMPRESS_ERROR", e.message, null)
+                                        } finally {
+                                            bitmap.recycle()
+                                        }
                                     } else {
-                                        result.error("SNAPSHOT_ERROR", "Failed to capture snapshot", null)
+                                        bitmap.recycle()
+                                        result.error("SNAPSHOT_ERROR", "Failed to capture snapshot: $copyResult", null)
                                     }
                                 }
 
@@ -891,6 +941,7 @@ class ArView(
                                 Handler(Looper.getMainLooper()),
                             )
                         } catch (e: Exception) {
+                            bitmap.recycle()
                             result.error("SNAPSHOT_ERROR", e.message, null)
                         }
                     }
@@ -1195,12 +1246,15 @@ class ArView(
     private fun notifyPlaneOrPointTap(hitResults: List<Map<String, Any>>) {
         mainScope.launch {
             try {
+                Log.d(TAG, "Sending ${hitResults.size} hit results to Flutter")
                 val serializedResults = ArrayList<HashMap<String, Any>>()
                 hitResults.forEach { hit ->
                     serializedResults.add(serializeHitResult(hit))
                 }
                 sessionChannel.invokeMethod("onPlaneOrPointTap", serializedResults)
+                Log.d(TAG, "Hit results sent to Flutter successfully")
             } catch (e: Exception) {
+                Log.e(TAG, "Error sending hit results to Flutter", e)
                 e.printStackTrace()
             }
         }

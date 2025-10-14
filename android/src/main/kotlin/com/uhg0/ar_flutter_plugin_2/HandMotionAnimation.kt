@@ -20,6 +20,7 @@ class HandMotionAnimation(
         private const val HALF_PI = PI.toFloat() / 2.0f
         private const val RADIUS_FACTOR = 20.0f
         private const val MARGIN_FACTOR = 1.2f
+        private const val ANIMATION_FRAME_DELAY = 50L // 20 FPS instead of continuous
     }
 
     override fun applyTransformation(interpolatedTime: Float, transformation: Transformation) {
@@ -29,17 +30,20 @@ class HandMotionAnimation(
 
         val handWidth = handImageView.width
         val handHeight = handImageView.height
-        
+
         val radius = (Math.min(containerView.width, containerView.height) / RADIUS_FACTOR) * MARGIN_FACTOR
 
-        var xPos = radius * cos(currentAngle)
-        var yPos = radius * sin(currentAngle)
+        val newXPos = radius * cos(currentAngle) + (containerView.width - handWidth) / 2.0f
+        val newYPos = radius * sin(currentAngle) + (containerView.height - handHeight) / 2.0f
 
-        xPos += (containerView.width - handWidth) / 2.0f
-        yPos += (containerView.height - handHeight) / 2.0f
+        // Only invalidate if position changed significantly (reduce frequency)
+        val deltaX = Math.abs(handImageView.x - newXPos)
+        val deltaY = Math.abs(handImageView.y - newYPos)
 
-        handImageView.x = xPos
-        handImageView.y = yPos
-        handImageView.invalidate()
+        if (deltaX > 1f || deltaY > 1f) {
+            handImageView.x = newXPos
+            handImageView.y = newYPos
+            handImageView.invalidate()
+        }
     }
 }
