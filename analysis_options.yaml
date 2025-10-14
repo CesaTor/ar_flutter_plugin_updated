@@ -1,0 +1,5 @@
+analyzer:
+  exclude:
+    - examples/**
+    - ios/Pods/**
+    - android/**

@@ -44,13 +44,13 @@ android {
     }
 
     defaultConfig {
-        minSdkVersion 28
+        minSdkVersion 29
         targetSdkVersion 34
     }
 }
 
 dependencies {
     implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk7:$kotlin_version"
-    implementation 'io.github.sceneview:arsceneview:2.2.1'
+    implementation 'io.github.sceneview:arsceneview:2.3.0'
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
 }
